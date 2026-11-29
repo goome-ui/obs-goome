@@ -81,7 +81,7 @@ struct bdoc {
     const js **sec;
     int nsec;
     goome_theme *sec_th;
-    int sec_built;
+    char *sec_built;
     goome_bitmap placeholder;
     int placeholder_ok;
     int skipped;
@@ -307,10 +307,11 @@ static const char *interp(bdoc *d, const char *s)
 typedef struct {
     const char *s;
     bdoc *d;
-    int bad;
+    int bad, depth;
 } ex;
 
 static double ex_tern(ex *e);
+static double ex_prim(ex *e);
 
 static void ex_sp(ex *e)
 {
@@ -332,7 +333,7 @@ static int ex_word(char c)
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.';
 }
 
-static double ex_prim(ex *e)
+static double ex_atom(ex *e)
 {
     ex_sp(e);
     const char *s = e->s;
@@ -396,6 +397,15 @@ static double ex_prim(ex *e)
     }
     e->bad = 1;
     return 0;
+}
+
+static double ex_prim(ex *e)
+{
+    if (e->depth > 200) return e->bad = 1, 0;
+    e->depth++;
+    double v = ex_atom(e);
+    e->depth--;
+    return v;
 }
 
 static double ex_mul(ex *e)
@@ -466,9 +476,11 @@ static double ex_tern(ex *e)
 {
     double c = ex_or(e);
     if (!ex_is(e, "?")) return c;
+    if (e->depth > 200) return e->bad = 1, 0;
+    e->depth++;
     double a = ex_tern(e);
-    if (!ex_is(e, ":")) return e->bad = 1, 0;
-    double b = ex_tern(e);
+    double b = ex_is(e, ":") ? ex_tern(e) : (e->bad = 1, 0);
+    e->depth--;
     return c != 0 ? a : b;
 }
 
@@ -477,7 +489,7 @@ static int calc(bdoc *d, const js *v, double *out)
     if (!v) return 0;
     if (v->type == JS_NUM || v->type == JS_BOOL) return *out = v->num, 1;
     if (v->type != JS_STR) return 0;
-    ex e = {v->str, d, 0};
+    ex e = {v->str, d, 0, 0};
     ex_sp(&e);
     if (!*e.s) return 0;
     double r = ex_tern(&e);
@@ -572,7 +584,7 @@ static void load_table(bn *n)
     n->ncols = nc, n->nrows = nr;
     n->items = cols, n->nitems = nc;
     n->colw = calloc((size_t)nc, sizeof(double));
-    n->cells = calloc((size_t)(nc * (nr ? nr : 1)), sizeof(char *));
+    n->cells = calloc((size_t)nc * (size_t)(nr ? nr : 1), sizeof(char *));
     if (!n->colw || !n->cells) {
         n->ncols = n->nrows = 0;
         for (int i = 0; i < nr; i++) free(rows[i]);
@@ -592,7 +604,7 @@ static void load_table(bn *n)
             char *e = p ? strchr(p, ',') : NULL;
             if (e) *e = 0;
             while (p && *p == ' ') p++;
-            n->cells[r * nc + c] = p ? p : "";
+            n->cells[(size_t)r * (size_t)nc + (size_t)c] = p ? p : "";
             p = e ? e + 1 : NULL;
         }
     }
@@ -621,6 +633,24 @@ static void load_plot(bn *n)
         n->vals[n->nvals++] = (float)v;
         s = end;
     }
+}
+
+static int fmt_ok(const char *f)
+{
+    int seen = 0;
+    for (; *f; f++) {
+        if (*f != '%') continue;
+        if (*++f == '%') continue;
+        if (seen++) return 0;
+        while (*f && strchr("-+ 0#", *f)) f++;
+        for (int k = 0; *f >= '0' && *f <= '9'; f++)
+            if (++k > 3) return 0;
+        if (*f == '.') f++;
+        for (int k = 0; *f >= '0' && *f <= '9'; f++)
+            if (++k > 3) return 0;
+        if (!*f || !strchr("fFeEgG", *f)) return 0;
+    }
+    return 1;
 }
 
 static int own_kind(int type)
@@ -848,7 +878,8 @@ bdoc *bdoc_parse(const char *text, size_t len, const char *dir, char *err, int e
     if (themes && themes->type == JS_ARR && themes->n) {
         d->sec = calloc((size_t)themes->n, sizeof(js *));
         d->sec_th = calloc((size_t)themes->n, sizeof(goome_theme));
-        if (d->sec && d->sec_th)
+        d->sec_built = calloc((size_t)themes->n, 1);
+        if (d->sec && d->sec_th && d->sec_built)
             for (int i = 0; i < themes->n; i++) d->sec[d->nsec++] = &themes->kids[i];
     }
     d->top = calloc((size_t)(root->n ? root->n : 1), sizeof(bn *));
@@ -934,6 +965,7 @@ void bdoc_free(bdoc *d)
     for (int i = 0; i < 3; i++) goome_font_free(d->fonts[i]);
     free(d->sec);
     free(d->sec_th);
+    free(d->sec_built);
     if (d->placeholder_ok) goome_bitmap_free(&d->placeholder);
     js_free(d->root);
     free(d->root);
@@ -1029,11 +1061,12 @@ static int push_style(bdoc *d, const js *st)
         int done = 0;
         for (int i = 0; i < d->nsec; i++)
             if (!strcmp(js_str(js_get(d->sec[i], "id"), ""), th)) {
-                if (!(d->sec_built & (1 << (i & 31)))) {
+                if (!d->sec_built[i]) {
                     d->sec_th[i] = *goome_ui_theme(u);
                     apply_theme_obj(d, &d->sec_th[i], d->sec[i], !strcmp(js_str(js_get(d->sec[i], "base"), "dark"), "light"));
-                    d->sec_built |= 1 << (i & 31);
+                    d->sec_built[i] = 1;
                 }
+                d->sec_th[i].font = goome_ui_theme(u)->font;
                 goome_ui_push_theme(u, &d->sec_th[i]), k++, done = 1;
                 break;
             }
@@ -1167,7 +1200,7 @@ static void draw_node(bdoc *d, bn *n, int root)
         if (v->kind == BV_INT) ch = goome_ui_slider_int(u, label, &v->i, (int)pnum(n, "min", 0), (int)pnum(n, "max", 100));
         else {
             const char *fmt = pstr(n, "fmt", "");
-            ch = goome_ui_slider(u, label, &v->d, pnum(n, "min", 0), pnum(n, "max", 1), fmt[0] ? fmt : NULL);
+            ch = goome_ui_slider(u, label, &v->d, pnum(n, "min", 0), pnum(n, "max", 1), fmt[0] && fmt_ok(fmt) ? fmt : NULL);
         }
         if (ch) changed(d, n);
         hover(d, n);
@@ -1222,7 +1255,7 @@ static void draw_node(bdoc *d, bn *n, int root)
                 goome_ui_table_row(u);
                 for (int c = 0; c < n->ncols; c++) {
                     if (c) goome_ui_table_next(u);
-                    goome_ui_label(u, "%s", n->cells[r * n->ncols + c]);
+                    goome_ui_label(u, "%s", n->cells[(size_t)r * (size_t)n->ncols + (size_t)c]);
                 }
             }
             goome_ui_table_end(u);
